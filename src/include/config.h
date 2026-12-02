@@ -3,8 +3,14 @@
 
 #include <sdkconfig.h>
 
-#define I2C_MASTER_SCL_IO  22
-#define I2C_MASTER_SDA_IO  21
+
+#define SIMULATION_MODE 1 // print IMU data 
+#define USE_ESP32C3 
+#define CONSOLE_TCP_PORT 2323
+#define CONSOLE_LINE_MAX_LEN 256
+
+#define LOOP_MS 10
+#define DT      (LOOP_MS / 1000.0f)
 
 #define MPU6050_DEFAULT_ADDRESS 0x68
 #define MPU6050_DEFAULT_CLOCK 100000 // 1MHz 
@@ -13,14 +19,7 @@
 #define ACCEL_FULL_SCALE_RANGE 8192 
 #define GYRO_FULL_SCALE_RANGE 65.5
 
-#define BLINK_LED_PIN 2
-
-// motors 
-#define MOTOR_A_IN1 (32)
-#define MOTOR_A_IN2 (33)
-#define MOTOR_B_IN1 (25)
-#define MOTOR_B_IN2 (26)
-
+#define BLINK_LED_PIN 8
 
 // wifi 
 #define FRIBOT_WIFI_SSID    "FRIBOT_NET"
@@ -39,8 +38,15 @@
 #define JOY_Y_CHANNEL      ADC_CHANNEL_7   // GPIO35
 #define BUTTON_PIN         GPIO_NUM_26
 
-// sonar sensor 
-#define SONAR_TRIG_PIN GPIO_NUM_5 
-#define SONAR_ECHO_PIN GPIO_NUM_14
+#define I2C_MASTER_SCL_IO  6   // was 22
+#define I2C_MASTER_SDA_IO  7   // was 21
+
+#define MOTOR_A_IN1        (0) // was 32
+#define MOTOR_A_IN2        (1) // was 33
+#define MOTOR_B_IN1        (3) // was 25
+#define MOTOR_B_IN2        (4) // was 26
+
+#define SONAR_TRIG_PIN     GPIO_NUM_5  // unchanged or change to other available pin
+#define SONAR_ECHO_PIN     GPIO_NUM_10 // was 14
 
 #endif

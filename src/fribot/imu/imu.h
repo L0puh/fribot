@@ -22,19 +22,27 @@ typedef struct {
    bool auto_wakeup;
 } imu_config_t;
 
+typedef struct { float x, y, z; } vec3f_t;
+
 typedef struct {
 
-   struct {
-      int16_t x, y, z;
-   } accel;
-   
-   struct {
-      int16_t x, y, z;
-   } gyro;
+   vec3f_t accel;   
+   vec3f_t gyro;
 
    bool recv_gyro;
    bool recv_accel;
 } imu_raw_data_t;
+
+typedef struct {
+
+   vec3f_t accel;   
+   vec3f_t gyro;
+
+   //TODO:
+   //filtered data's values
+
+} imu_physical_t;
+
 
 /* PUBLIC */
 esp_err_t imu_init(imu_handle_t* dev, const imu_config_t config);
@@ -44,6 +52,8 @@ esp_err_t imu_whoami_check(imu_handle_t *dev);
 esp_err_t imu_read(imu_handle_t *dev, const uint8_t addr, uint8_t *buf, const uint8_t size);
 esp_err_t imu_write(imu_handle_t *dev, const uint8_t addr, const uint8_t *buf, const uint8_t size);
 esp_err_t imu_read_raw_data(imu_handle_t *dev, imu_raw_data_t *data);
+bool imu_to_physical(const imu_handle_t *dev, const imu_raw_data_t *raw, imu_physical_t *out);
+
 
 /* PRIVATE */
 esp_err_t imu_configure(imu_handle_t* dev, const imu_config_t config);

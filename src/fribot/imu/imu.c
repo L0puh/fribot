@@ -75,6 +75,13 @@ esp_err_t imu_read_raw_data(imu_handle_t *dev, imu_raw_data_t *data)
    return ret;
 }
 
+bool imu_to_physical(const imu_handle_t *dev, const imu_raw_data_t *raw, imu_physical_t *out)
+{
+   if (!raw->recv_accel || !raw->recv_gyro) return false;
+   out->accel = (vec3f_t){ raw->accel.x / dev->accel_sens, raw->accel.y / dev->accel_sens, raw->accel.z / dev->accel_sens };
+   out->gyro  = (vec3f_t){ raw->gyro.x  / dev->gyro_sens,  raw->gyro.y  / dev->gyro_sens,  raw->gyro.z  / dev->gyro_sens };
+   return true;
+}
 
 esp_err_t imu_write(imu_handle_t *dev, const uint8_t addr, 
       const uint8_t *buf, const uint8_t size)

@@ -2,6 +2,8 @@
 #include "console.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "freertos/idf_additions.h"
+#include "freertos/projdefs.h"
 #include "fribot.h"
 #include "blink.h"
 #include "imu.h"
@@ -13,42 +15,14 @@
 #include "wifi.h"
 #include "rx.h"
 
+#include <math.h>
 #include <nvs_flash.h>
 #include <stdint.h>
 #include <esp_timer.h>
 #include <string.h>
 
-static int dbg_do_toggle(int argc, char **argv)
-{
-   const char* dbg_commands[] = {
-      [0] = "motor_a",
-      [1] = "motor_b",
-      [2] = "imu"
-   };
 
-   if (argc != 2) {
-      printf("no argument is provided, see help\n");
-      return 1;
-   }
-   
-   for (uint8_t i = 0; i < 3; i++)
-   {
-      if (strcmp(argv[1], dbg_commands[i]) == 0)
-      {
-         if (i < 2){
-            bool t = ctx_g.motors[i].enabled;
-            ctx_g.motors[i].enabled = !t;
-            printf("!> turn %s motor %s\n", t ? "OFF": "ON", i==0 ? "A": "B");
-         } else {
-            printf("!> turn %s IMU\n",  ctx_g.imu_handle.enabled ? "OFF": "ON");
-            ctx_g.imu_handle.enabled = !ctx_g.imu_handle.enabled;
-         }
-         return 0;
-      }
-   }
-   printf("wrong argument: %s\n", argv[1]);
-   return 1;
-}
+context_t ctx_g;
 
 void dead_loop() {
    while(true) {}
@@ -74,7 +48,7 @@ esp_err_t setup(void)
 
    wifi_init_softap();
    udp_server_init();
-   
+
    ret = imu_init(&ctx_g.imu_handle, imu_default_config());
 
    if (ret != ESP_OK){
@@ -89,12 +63,22 @@ esp_err_t setup(void)
    setup_motors(&ctx_g.motors[0], &ctx_g.motors[1]);
    xTaskCreate(heartbeat, "heartbeat", 2048, NULL, 1, NULL);
 
-   ret = sonar_init();
-   ESP_ERROR_CHECK(ret);
+   // ret = sonar_init();
+   //  ESP_ERROR_CHECK(ret);
+
+   ret = balance_init(&ctx_g.balance);
+   if (ret != ESP_OK)
+   {
+      ESP_LOGE("entry", "failed to init balance");
+      blink_times(BLINK_DEBUG, 1000);
+      dead_loop();
+   }
+
 
    ESP_LOGI("entry", "SETUP OK!");
    return ret;
 }
+
 
 void loop(void)
 {
@@ -107,12 +91,12 @@ void loop(void)
 #else 
    xTaskCreate(rx_task, "rx task", 4096, NULL, 5, NULL);
 #endif 
-  // ESP_ERROR_CHECK(ret);
+   // ESP_ERROR_CHECK(ret);
    ESP_LOGI("entry", "ready to start the loop");
 
    ctx_g.motors[0].enabled = false;
    ctx_g.motors[1].enabled = false;
-   
+
    int64_t last_time = -1;
    while (true)
    {
@@ -139,45 +123,77 @@ void loop(void)
          //}
 
          // debug version for now
-            
-         float distance = sonar_measure_cm();
+
+         // float distance = sonar_measure_cm();
          rx_data_t rx_data = rx_get_data();
          ESP_LOGI("entry", "reading rx data: %lld ms / %lld ms", rx_data.last_ms, last_time);
-         ESP_LOGI("entry", "distance measured: %2f", distance);
-         if (rx_data.last_ms != last_time)
-         {
-            last_time = rx_data.last_ms;
 
-            if (distance >= 0.0f && distance <= 5.0f) {
-               motor_stop(&ctx_g.motors[0]);
-               motor_stop(&ctx_g.motors[1]);
-               vTaskDelay(pdMS_TO_TICKS(200));
-
-               motor_backward(&ctx_g.motors[0], 165);
-               motor_backward(&ctx_g.motors[1], 165);
-               vTaskDelay(pdMS_TO_TICKS(400));
-
-               motor_forward(&ctx_g.motors[0], 165);
-               motor_backward(&ctx_g.motors[1], 165);
-               vTaskDelay(pdMS_TO_TICKS(500));
-
-               motor_stop(&ctx_g.motors[0]);
-               motor_stop(&ctx_g.motors[1]);
-
-            } else if (distance > 5.0f) {
-               motor_forward(&ctx_g.motors[0], 165);
-               motor_forward(&ctx_g.motors[1], 165);
-            }
-         } else {
+         if (last_time - rx_data.last_ms > 500) {
             motor_stop(&ctx_g.motors[0]);
             motor_stop(&ctx_g.motors[1]);
+         } else {
+            motor_forward(&ctx_g.motors[0], 150);
+            motor_backward(&ctx_g.motors[1], 150);
          }
       }
       vTaskDelay(pdMS_TO_TICKS(100));
    }
 }
 
+void simulation_loop(void)
+{
+   ESP_LOGI("entry", "balance loop");
+
+   imu_physical_t data;
+   ESP_ERROR_CHECK(set_console_mode(CONSOLE_CALIBRATE_IMU));
+   if (console_tcp_start() != ESP_OK)
+   {
+      ESP_LOGE("entry", "failed to start tcp console task!");
+   }
+
+   TickType_t last_wake = xTaskGetTickCount();
+
+   int n = 0;
+   while (true)
+   {
+      ctx_g.raw_data.recv_accel = false;
+      ctx_g.raw_data.recv_gyro = false;
+
+      if (ctx_g.balance.state.calibrating) 
+      {
+         stop_both_motors(ctx_g.motors, 2);
+         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(LOOP_MS));
+         continue;
+      }
+
+      esp_err_t ret = imu_read_raw_data(&ctx_g.imu_handle, &ctx_g.raw_data);
+
+      if (ret == ESP_OK && imu_to_physical(&ctx_g.imu_handle, &ctx_g.raw_data, &data)) {
+         float u = balance_step(&ctx_g.balance, &data, DT);
+         float duty = balance2duty(u, &ctx_g.balance);
+         drive_both_motors(ctx_g.motors, 2, -duty);
+
+         if (++n % 50 == 0) {
+            printf("acc %.2f %.2f %.2f | gyro %.1f %.1f %.1f | u %.3f duty %.3f\n",
+                  data.accel.x, data.accel.y, data.accel.z,
+                  data.gyro.x, data.gyro.y, data.gyro.z, u, duty);
+         }
+      } else {
+         stop_both_motors(ctx_g.motors, 2);
+      }
+
+      vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(LOOP_MS));
+   }
+}
+
+
+
 void app_main(void) {
    setup();
+#ifdef SIMULATION_MODE
+   simulation_loop();
+#else
    loop();
+#endif 
 }
+

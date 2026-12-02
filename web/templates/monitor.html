@@ -1,85 +1,232 @@
 {% extends "base.html" %}
 
-{% block title %}FRIBOT / monitor{% endblock %}
+{% block title %}FRIBOT / tuning{% endblock %}
 
 {% block content %}
+<style>
+.tune { max-width: 760px; margin: 0 auto; }
+.tune h1 { margin-bottom: 4px; }
+.tune h2 { font-size: 1.05rem; margin: 28px 0 4px; }
+.muted { opacity: .65; font-size: .9em; }
+#status { margin: 0 0 12px; }
+#status.ok { color: #16a34a; }
+#status.bad { color: #dc2626; }
+#status.busy { color: #d97706; }
+.row { padding: 10px 0; border-bottom: 1px solid var(--border, #8884); }
+.row.changed { background: #d9770622; }
+.row .top { display: flex; justify-content: space-between; gap: 12px; align-items: center; }
+.row output { font-family: monospace; font-weight: 600; }
+.row input[type=range] { width: 100%; margin: 6px 0 2px; }
+.row select { padding: 6px; }
+.hint { font-size: .85em; opacity: .7; line-height: 1.4; }
+.bar { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 0;
+       background: var(--bg, Canvas); border-top: 1px solid var(--border, #8884); margin-top: 16px; }
+button { padding: 8px 14px; cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+#out { height: 200px; overflow: auto; background: #111; color: #9f9; padding: 10px;
+       font-size: 12px; white-space: pre-wrap; }
+#cmdform { display: flex; gap: 8px; margin-top: 8px; }
+#cmd { flex: 1; min-width: 0; padding: 8px; }
+#err { color: #dc2626; min-height: 1.2em; }
+</style>
 
-{% if flash_running %}
-<meta http-equiv="refresh" content="2">
-{% endif %}
+<div class="tune">
+  <h1>Balance tuning</h1>
+  <p id="status">Connecting to robot…</p>
+  <div id="form"></div>
 
-<h1>monitor</h1>
+  <div class="bar">
+    <button id="apply" disabled>Apply changes</button>
+    <button id="revert" disabled>Revert</button>
+    <button id="read">Reload from robot</button>
+    <button id="calibrate">Calibrate gyro</button>
+  </div>
 
-<!-- ===== serial console ===== -->
-<h2>serial</h2>
+  <h2>Console</h2>
+  <pre id="out"></pre>
+  <form id="cmdform">
+    <input id="cmd" autocomplete="off" placeholder="show / set Kp 0.08 / calibrate / balpoint">
+    <button>Send</button>
+  </form>
+  <p id="err"></p>
 
-<form method="post" action="/monitor/start" style="display:inline">
-    <button>start</button>
-</form>
-<form method="post" action="/monitor/stop" style="display:inline">
-    <button>stop</button>
-</form>
-
-<pre id="out" style="height:400px;overflow:auto;background:#111;color:#0f0;padding:1em;"></pre>
-
-<form id="cmdform" style="margin:1em 0">
-    <input id="cmd" autocomplete="off" placeholder="toggle motor_a" style="width:60%">
-    <button>send</button>
-</form>
-
-<p>
-    <button class="quick" data-cmd="toggle motor_a">motor A</button>
-    <button class="quick" data-cmd="toggle motor_b">motor B</button>
-    <button class="quick" data-cmd="toggle imu">IMU</button>
-</p>
-<p id="err" style="color:red"></p>
+  <h2>Saved logs</h2>
+  {% for log in logs %}
+    <div><a href="/logs/{{ log.name }}">{{ log.name }}</a></div>
+  {% else %}
+    <p class="muted">No logs</p>
+  {% endfor %}
+</div>
 
 <script>
-async function sendCmd(cmd) {
-    const r = await fetch('/monitor/send', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({cmd})
-    });
-    const j = await r.json();
-    document.getElementById('err').textContent = j.ok ? '' : j.error;
-}
+// group, key, label, min, max, step, unit, hint
+const PARAMS = [
+ ['Controller','Kp','Kp (proportional)',0,0.5,0.001,'',
+  'Higher: reacts harder to tilt. Too high: shakes. Too low: slow, falls over. Keep it well above Kd × typical rate.'],
+ ['Controller','Ki','Ki (integral)',0,0.1,0.001,'',
+  'Higher: lets it settle on a lopsided balance point and removes drift. Too high: slow growing swing. Try 0.01.'],
+ ['Controller','Kd','Kd (derivative)',0,0.1,0.001,'',
+  'Higher: damps oscillation. Too high: motors buzz and chatter from gyro noise.'],
+ ['Balance','balance_point','Balance point',-20,20,0.1,'°',
+  'Angle treated as upright. If it keeps rolling one way when it should hold still, shift this. Use the button above to measure it.'],
+ ['Balance','alpha','Filter alpha',0.9,0.999,0.001,'',
+  'Higher: trusts gyro, smooth but drifts. Lower: trusts accelerometer, no drift but noisy when vibrating.'],
+ ['Safety','fall_angle','Fall angle',5,60,0.5,'°',
+  'Tilt beyond which motors cut. Higher: more recovery chances, but it can drive hard while falling.'],
+ ['Safety','rearm_angle','Rearm angle',0,15,0.1,'°',
+  'After a fall, motors restart only inside this angle. Lower: it must be held more upright.'],
+ ['Safety','rearm_rate','Rearm rate',0,100,1,'°/s',
+  'After a fall, motors restart only below this rotation speed. Lower: it must be nearly still.'],
+ ['Motors','deadband','Deadband',0,0.5,0.01,'',
+  'Minimum power that moves the wheels. Too low: motors hum. Too high: jerky, overshoots around upright.'],
+ ['Motors','max_duty','Max duty',0,1,0.01,'',
+  'Cap on motor power. Higher: stronger recovery, more battery sag. Lower: safer for first tests.'],
+ ['Accelerometer offsets','fwd_offset','Forward offset',-0.5,0.5,0.001,'',
+  'Shifts the measured tilt. Mostly acts like a slow balance-point change, so prefer the balance point.'],
+ ['Accelerometer offsets','up_offset','Up offset',-0.5,0.5,0.001,'',
+  'Corrects a sensor that reads off-vertical when level. Leave at 0 unless the sensor is miscalibrated.'],
+];
+const AXES = [
+ ['fwd_axis','Forward accel axis',[[0,'X'],[1,'Y'],[2,'Z']]],
+ ['up_axis','Up accel axis',[[0,'X'],[1,'Y'],[2,'Z']]],
+ ['gyro_axis','Gyro axis',[[0,'X'],[1,'Y'],[2,'Z']]],
+ ['fwd_sign','Forward sign',[[1,'+1'],[-1,'-1']]],
+ ['up_sign','Up sign',[[1,'+1'],[-1,'-1']]],
+ ['gyro_sign','Gyro sign',[[1,'+1'],[-1,'-1']]],
+];
 
-document.getElementById('cmdform').addEventListener('submit', async e => {
-    e.preventDefault();
-    const input = document.getElementById('cmd');
-    if (input.value.trim()) await sendCmd(input.value);
-    input.value = '';
+const $ = id => document.getElementById(id);
+const units = {};
+let html = '', group = '';
+for (const [g,k,l,mn,mx,st,u,h] of PARAMS) {
+  units[k] = u;
+  if (g !== group) {
+    group = g;
+    html += `<h2>${g}</h2>`;
+    if (g === 'Balance')
+      html += `<div class="row"><button id="findbp">Find balance point</button>
+        <div class="hint">Hold the robot where its weight balances (for example on a finger under the axle).
+        Motors turn off, it waits 3 s, then averages 2 s of tilt readings.</div></div>`;
+  }
+  html += `<div class="row" id="row-${k}">
+    <div class="top"><label for="${k}">${l}</label><output id="o-${k}"></output></div>
+    <input id="${k}" data-cfg="${k}" type="range" min="${mn}" max="${mx}" step="${st}" value="${mn}">
+    <div class="hint">${h}</div></div>`;
+}
+html += `<h2>IMU orientation</h2>
+  <p class="muted">Wrong axis or sign makes the robot drive into its fall. If it speeds up as it tips, flip a sign.</p>`;
+for (const [k,l,opts] of AXES)
+  html += `<div class="row" id="row-${k}"><div class="top"><label for="${k}">${l}</label>
+    <select id="${k}" data-cfg="${k}">${opts.map(o=>`<option value="${o[0]}">${o[1]}</option>`).join('')}</select></div></div>`;
+$('form').innerHTML = html;
+
+const fields = [...document.querySelectorAll('[data-cfg]')];
+const device = {};          // last values reported by the robot
+const edited = new Set();   // fields touched but not applied yet
+let loaded = false, connected = false, busy = false;
+
+const show = el => { const o = $('o-' + el.dataset.cfg);
+  if (o) o.textContent = el.value + (units[el.dataset.cfg] || ''); };
+const changed = el => { const k = el.dataset.cfg;
+  return k in device && Math.abs(Number(el.value) - Number(device[k])) > 1e-4; };
+
+function refresh() {
+  let n = 0;
+  fields.forEach(el => { const c = changed(el);
+    $('row-' + el.dataset.cfg).classList.toggle('changed', c); if (c) n++; });
+  $('apply').disabled = !connected || busy || n === 0;
+  $('revert').disabled = n === 0;
+  $('apply').textContent = n ? `Apply ${n} change${n > 1 ? 's' : ''}` : 'Apply changes';
+  ['read','calibrate'].forEach(i => $(i).disabled = !connected || busy);
+  $('findbp').disabled = !connected || busy;
+}
+fields.forEach(el => {
+  show(el);
+  el.addEventListener('input', () => { edited.add(el.dataset.cfg); show(el); refresh(); });
 });
 
-document.querySelectorAll('.quick').forEach(b =>
-    b.addEventListener('click', () => sendCmd(b.dataset.cmd)));
+function setStatus(t, c) { $('status').textContent = t; $('status').className = c || ''; }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function send(body) {
+  try {
+    const r = await fetch('/monitor/send', { method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!r.ok || !j.ok) { $('err').textContent = j.error || 'Command failed'; return false; }
+    $('err').textContent = '';
+    return true;
+  } catch (e) { $('err').textContent = e.message; return false; }
+}
+
+$('apply').onclick = async () => {
+  const cmds = fields.filter(changed).map(el => `set ${el.dataset.cfg} ${el.value}`);
+  if (!cmds.length) return;
+  if (await send({cmds})) { edited.clear(); await send({cmd: 'show'}); }
+  refresh();
+};
+$('revert').onclick = () => {
+  edited.clear();
+  fields.forEach(el => { if (el.dataset.cfg in device) { el.value = device[el.dataset.cfg]; show(el); } });
+  refresh();
+};
+$('read').onclick = async () => { edited.clear(); await send({cmd: 'show'}); };
+$('calibrate').onclick = async () => {
+  if (!confirm('Keep the robot completely still. Start gyro calibration?')) return;
+  busy = true; refresh(); setStatus('Calibrating gyro (about 3 s)…', 'busy');
+  await send({cmd: 'calibrate'});
+  await sleep(3500); busy = false; refresh();
+};
+$('findbp').onclick = async () => {
+  if (!confirm('Hold the robot at its balance position now. Sampling starts in 3 s and takes 2 s.')) return;
+  edited.delete('balance_point');
+  busy = true; refresh(); setStatus('Hold still… sampling in 3 s, then 2 s', 'busy');
+  if (await send({cmd: 'balpoint'})) {
+    await sleep(5500);
+    await send({cmd: 'show'});
+  }
+  busy = false; refresh();
+};
+$('cmdform').onsubmit = async e => {
+  e.preventDefault();
+  const cmd = $('cmd').value.trim();
+  if (cmd && await send({cmd})) $('cmd').value = '';
+};
+
+const CFG = /^CFG\s+(\w+)\s+(-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)/;
+
+async function poll() {
+  try {
+    const d = await (await fetch('/monitor/data')).json();
+    $('out').textContent = d.lines.slice(-150).join('\n');
+    $('out').scrollTop = $('out').scrollHeight;
+
+    connected = d.connected;
+    if (!connected) {
+      loaded = false;
+      setStatus('Not connected: ' + (d.error || 'retrying…') + ' (join FRIBOT_NET Wi-Fi)', 'bad');
+      refresh(); return;
+    }
+    if (!busy) setStatus('Connected', 'ok');
+
+    const start = d.lines.lastIndexOf('-- connected --') + 1;   // current connection only
+    for (const line of d.lines.slice(start)) {
+      const m = line.match(CFG);
+      if (m) device[m[1]] = m[2];
+    }
+    fields.forEach(el => {
+      const k = el.dataset.cfg;
+      if (k in device && !edited.has(k) && el !== document.activeElement) {
+        el.value = device[k]; show(el);
+      }
+    });
+    refresh();
+    if (!loaded) { loaded = true; send({cmd: 'show'}); }
+  } catch (e) {
+    connected = false; setStatus('Cannot reach the Flask server', 'bad'); refresh();
+  }
+}
+setInterval(poll, 500);
+poll();
 </script>
-
-
-<script>
-setInterval(async () => {
-    const r = await fetch('/monitor/data').then(r => r.json());
-    const el = document.getElementById('out');
-    el.textContent = r.lines.join('\n');
-    el.scrollTop = el.scrollHeight;
-}, 500);
-</script>
-
-{% if selected %}
-<h2>logs</h2>
-<p>
-    {{ selected.name }}
-    · <a href="/logs/{{ selected.name }}">save</a>
-</p>
-<pre>{{ content }}</pre>
-{% else %}
-<p class="muted">no logs</p>
-{% endif %}
-
-<h2>logs</h2>
-{% for log in logs %}
-    <a href="/monitor?file={{ log.name }}">{{ log.name }}</a><br>
-{% endfor %}
-
 {% endblock %}

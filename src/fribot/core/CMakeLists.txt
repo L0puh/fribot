@@ -1,6 +1,7 @@
 set(CORE_SRCS 
     blink.c
     entry.c
+    console.c
 )
 
 idf_component_register(
@@ -8,6 +9,7 @@ idf_component_register(
     INCLUDE_DIRS 
         "." 
         "../../include"
+        "../imu/"
     REQUIRES 
         freertos
         esp_driver_gpio

@@ -1,7 +1,6 @@
 set(RX_SRCS 
    rx.c 
    cmd.c 
-   console.c
    wifi.c
 )
 

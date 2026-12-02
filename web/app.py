@@ -2,6 +2,7 @@ import os
 import shlex
 import subprocess
 import threading
+import socket 
 from datetime import datetime, timezone
 from pathlib import Path
 from dotenv import get_key
@@ -36,42 +37,101 @@ write_lock = threading.Lock()
 
 serial_log_path = None
 
+ESP_HOST = os.environ.get("ESP_HOST", "192.168.4.1")
+ESP_PORT = int(os.environ.get("ESP_PORT", "2323"))
+
+reader_thread = None
+
+last_err = ""
+def ensure_reader():
+    global reader_thread
+    if reader_thread and reader_thread.is_alive():
+        return
+    serial_stop.clear()
+    reader_thread = threading.Thread(target=reader, daemon=True)
+    reader_thread.start()
+
 def reader():
-    global serial_conn, serial_log_path
-    serial_log_path = LOG_DIR / f"serial_{datetime.now():%Y-%m-%d_%H-%M-%S}.log"
-    try:
-        serial_conn = serial.Serial("/dev/ttyUSB0", 115200, timeout=1)
-        with serial_log_path.open("w", encoding="utf-8") as f:
-            while not serial_stop.is_set():
-                line = serial_conn.readline()
-                if line:
-                    text = line.decode("utf-8", errors="replace").rstrip()
-                    serial_buf.append(text)
-                    f.write(text + "\n")
-                    f.flush()
-    except Exception as e:
-        serial_buf.append(f"ERROR: {e}")
-    finally:
-        if serial_conn: serial_conn.close()
-        serial_conn = None 
+    global serial_conn
+    log_file = LOG_DIR / f"serial_{datetime.now():%Y-%m-%d_%H-%M-%S}.log"
+    print("trying to connect...")
+    with log_file.open("w", encoding="utf-8") as f:
+        def emit(text):
+            serial_buf.append(text)
+            f.write(text + "\n")
+            f.flush()
+
+        warned = False
+        while not serial_stop.is_set():
+            sock, buf = None, b""
+            try:
+                sock = socket.create_connection((ESP_HOST, ESP_PORT), timeout=3)
+                sock.settimeout(1)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                serial_conn = sock
+                warned = False
+                emit("-- connected --")
+                while not serial_stop.is_set():
+                    try:
+                        chunk = sock.recv(1024)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        raw, buf = buf.split(b"\n", 1)
+                        text = raw.decode("utf-8", errors="replace").replace("\r", "").rstrip()
+                        while text.startswith("dbg> "):
+                            text = text[5:]
+                        if text:
+                            emit(text)
+            except OSError as e:
+                global last_err 
+                last_err = f"{type(e).__name__}: {e}"
+                print("error: ", last_err)
+            finally:
+                serial_conn = None
+                if sock:
+                    sock.close()
+            if not serial_stop.is_set():
+                if not warned:
+                    emit("-- disconnected, retrying --")
+                    warned = True
+                time.sleep(1)
 
 @app.post("/monitor/start")
 def monitor_start():
-    if serial_conn is not None and not serial_stop.is_set():
-        return redirect(url_for("monitor"))
-    serial_stop.clear()
-    serial_buf.clear()
-    threading.Thread(target=reader, daemon=True).start()
+    ensure_reader()
     return redirect(url_for("monitor"))
+
+@app.get("/monitor/data")
+def monitor_data():
+    return {"lines": list(serial_buf), "connected": serial_conn is not
+            None, "error": last_err}
+
+@app.post("/monitor/send")
+def monitor_send():
+    data = request.get_json(silent=True) or {}
+    cmds = data.get("cmds") or [data.get("cmd", "")]
+    cmds = [str(c).replace("\r", " ").replace("\n", " ").strip() for c in cmds]
+    if not cmds or len(cmds) > 40 or any(not c or len(c) > 100 for c in cmds):
+        return {"ok": False, "error": "empty or too long"}, 400
+
+    conn = serial_conn
+    if conn is None:
+        return {"ok": False, "error": "robot not connected"}, 409
+    try:
+        with write_lock:
+            conn.sendall("".join(c + "\n" for c in cmds).encode("utf-8"))
+    except Exception as e:
+        return {"ok": False, "error": str(e)}, 500
+    return {"ok": True}
 
 @app.post("/monitor/stop")
 def monitor_stop():
     serial_stop.set()
     return redirect(url_for("monitor"))
-
-@app.get("/monitor/data")
-def monitor_data():
-    return {"lines": list(serial_buf), "running": not serial_stop.is_set()}
 
 
 def log_path():
@@ -176,29 +236,9 @@ def flash_firmware():
     flash("flash started. open the monitor to follow the saved log.", "ok")
     return redirect(url_for("monitor"))
 
-
-@app.post("/monitor/send")
-def monitor_send():
-    cmd = (request.get_json(silent=True) or {}).get("cmd", "")
-    cmd = cmd.replace("\r", " ").replace("\n", " ").strip()   
-    if not cmd or len(cmd) > 100:
-        return {"ok": False, "error": "empty or too long"}, 400
-
-    conn = serial_conn
-    if serial_stop.is_set() or conn is None or not conn.is_open:
-        return {"ok": False, "error": "monitor is not running, press start"}, 409
-
-    try:
-        with write_lock:
-            conn.write((cmd + "\n").encode("utf-8"))
-            conn.flush()
-    except Exception as e:
-        return {"ok": False, "error": str(e)}, 500
-
-    return {"ok": True}
-
 @app.get("/monitor")
 def monitor():
+    ensure_reader()
     logs = sorted(LOG_DIR.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
     selected = request.args.get("file")
     selected_path = LOG_DIR / Path(selected).name if selected else (logs[0] if logs else None)
@@ -227,4 +267,5 @@ def health():
 
 
 if __name__ == "__main__":
+    ensure_reader()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), debug=False)
